@@ -60,6 +60,10 @@ public:
     explicit LockManager(std::unordered_map<std::string, int> initial_data);
     Transaction begin();
     void acquire(Transaction& transaction, const std::string& key, LockMode mode);
+    // Reads and writes retain their logical locks until commit or abort.
+    // For read-modify-write, acquire EXCLUSIVE before reading; upgrades are unsupported.
+    int read(Transaction& transaction, const std::string& key);
+    void write(Transaction& transaction, const std::string& key, int value);
     void commit(Transaction& transaction);
     void abort(Transaction& transaction);
 

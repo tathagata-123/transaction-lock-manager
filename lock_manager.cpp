@@ -134,6 +134,21 @@ void LockManager::acquire(Transaction& transaction, const std::string& key, Lock
     acquire_locked(transaction, key, mode, lock);
 }
 
+int LockManager::read(Transaction& transaction, const std::string& key) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    acquire_locked(transaction, key, LockMode::SHARED, lock);
+    const auto staged = transaction.staged_writes_.find(key);
+    if (staged != transaction.staged_writes_.end())
+        return staged->second;
+    return data_.at(key);
+}
+
+void LockManager::write(Transaction& transaction, const std::string& key, int value) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    acquire_locked(transaction, key, LockMode::EXCLUSIVE, lock);
+    transaction.staged_writes_[key] = value;
+}
+
 void LockManager::acquire_locked(Transaction& transaction, const std::string& key, LockMode mode,
                                 std::unique_lock<std::mutex>& lock) {
     if (grant_locked(transaction, key, mode))
@@ -169,6 +184,13 @@ void LockManager::acquire_locked(Transaction& transaction, const std::string& ke
 
 void LockManager::finish_locked(Transaction& transaction, TransactionState terminal_state) {
     validate_transaction_locked(transaction);
+    // Publish the entire write set under mutex_ before releasing any logical lock.
+    // Fixed keys and integer values let commit update existing entries in place.
+    if (terminal_state == TransactionState::COMMITTED) {
+        for (const auto& staged : transaction.staged_writes_)
+            data_.at(staged.first) = staged.second;
+    }
+    transaction.staged_writes_.clear();
     if (transaction.pending_key_) {
         auto& queue = lock_table_.at(*transaction.pending_key_).waiting_queue;
         for (auto request = queue.begin(); request != queue.end(); ++request) {
@@ -182,7 +204,6 @@ void LockManager::finish_locked(Transaction& transaction, TransactionState termi
     for (const auto& key : transaction.held_keys_)
         lock_table_.at(key).holders.erase(transaction.id_);
     transaction.held_keys_.clear();
-    transaction.staged_writes_.clear();
     transaction.state_ = terminal_state;
     condition_.notify_all();
 }
