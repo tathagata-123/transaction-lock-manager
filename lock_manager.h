@@ -18,6 +18,7 @@ class LockManager;
 
 // Use each handle from one calling thread. Finish it before destruction;
 // its originating manager must outlive the handle and all threads using it.
+// At most one blocking acquisition may be outstanding per transaction.
 class Transaction {
 public:
     Transaction(const Transaction&) = delete;
@@ -43,6 +44,7 @@ class LockManager {
 public:
     explicit LockManager(std::unordered_map<std::string, int> initial_data);
     Transaction begin();
+    void acquire(Transaction& transaction, const std::string& key, LockMode mode);
     void commit(Transaction& transaction);
     void abort(Transaction& transaction);
 
@@ -59,7 +61,11 @@ private:
     static bool compatible(LockMode first, LockMode second);
     // All _locked helpers require mutex_. Logical locks survive API calls.
     void validate_transaction_locked(const Transaction& transaction) const;
+    std::unordered_set<TransactionId> blockers_locked(
+        const Resource& resource, TransactionId transaction_id, LockMode mode) const;
     bool grant_locked(Transaction& transaction, const std::string& key, LockMode mode);
+    void acquire_locked(Transaction& transaction, const std::string& key, LockMode mode,
+                        std::unique_lock<std::mutex>& lock);
     void finish_locked(Transaction& transaction, TransactionState terminal_state);
 
     std::unordered_map<std::string, int> data_;
