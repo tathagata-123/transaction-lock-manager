@@ -44,6 +44,7 @@ public:
 
 private:
     friend class LockManager;
+    friend struct TestInspection;
     Transaction(TransactionId id, const LockManager* manager)
         : id_(id), manager_(manager) {}
 
@@ -68,6 +69,8 @@ public:
     void abort(Transaction& transaction);
 
 private:
+    friend struct TestInspection;
+    friend struct DemoInspection;
     struct LockRequest {
         TransactionId transaction_id;
         LockMode mode;
