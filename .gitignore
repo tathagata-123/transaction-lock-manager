@@ -1,0 +1,11 @@
+/demo
+/test_lock_manager
+/test_lock_manager_tsan
+/a.out
+*.o
+*.dSYM/
+
+.DS_Store
+*.swp
+*.swo
+*~

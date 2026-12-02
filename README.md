@@ -1,23 +1,13 @@
 # Concurrent Transaction Lock Manager
 
-## Overview
+A C++17 implementation of rigorous two-phase locking over a fixed set of string
+keys and integer values. It supports concurrent readers, fair admission of
+conflicting requests and deadlock detection that accounts for waiting queues.
 
-A standalone, in-memory C++17 concurrency-control component implementing rigorous
-two-phase locking and queue-aware deadlock detection. It coordinates transactions
-over a fixed set of string keys and integer values, allowing concurrent readers
-while isolating conflicting accesses and resolving deadlocks. It is a component
-for studying transaction concurrency control, not a complete database engine.
-
-## Key features
-
-- Shared and exclusive logical locks with transaction-scoped ownership.
-- Fair per-resource waiting queues and compatible reader admission.
-- Condition-variable-based blocking.
-- Queue-aware wait-for graph construction.
-- Recursive DFS-based cycle detection and cycle reconstruction.
-- Requester-based victim selection and automatic deadlock rollback.
-- Private staged writes and atomic in-memory commit.
-- Rigorous two-phase locking: all logical locks remain held until commit or abort.
+- Shared and exclusive locks remain held until commit or abort.
+- Blocked requests wait on a condition variable.
+- Recursive DFS detects cycles; the transaction that creates a deadlock is aborted.
+- Writes are staged privately and published atomically in memory on commit.
 
 ## Architecture
 
@@ -36,17 +26,15 @@ LockManager
 Wait-for graph: waiting transaction -> blocking transactions
 ```
 
-The holder map records transaction IDs and lock modes. Each resource's queue is a
-vector of pending requests in arrival order. A transaction tracks its owned keys
-so completion can release its locks without scanning the entire resource table.
-Its staged-write map is private until commit; reads first consult that map.
+Each resource has a holder map of transaction IDs to lock modes and a vector of
+pending requests in arrival order. Transactions track owned keys for cleanup and
+staged writes for read-your-writes behaviour.
 
-The **internal mutex** protects metadata and data accesses during API operations.
-The **logical locks** belong to transactions and survive individual API calls.
-A blocked acquisition releases the internal mutex through `condition_variable::wait`
-while retaining its existing logical locks. Other transactions can therefore make
-progress on unrelated resources. After waking, the acquisition rechecks eligibility
-under the mutex.
+The internal mutex protects metadata and data during API operations. Logical locks
+belong to transactions and survive API calls. A blocked acquisition releases the
+mutex through `condition_variable::wait` while retaining its logical locks, so
+other transactions can progress on unrelated resources. After waking, it rechecks
+eligibility under the mutex.
 
 ## Core algorithms
 
@@ -55,10 +43,10 @@ under the mutex.
    waiting queue. A fresh request examines the whole queue. The same rule drives
    both admission and graph construction.
 2. **Fair admission.** Grant a request only when its blocker set is empty.
-   Compatible readers may hold a resource together, including after a queued
-   writer completes. A late reader cannot bypass an earlier writer. Sufficient
-   existing ownership is reused immediately; shared-to-exclusive upgrades are
-   rejected without discarding the existing lock or aborting the transaction.
+   Compatible readers may hold a resource together. A late reader cannot bypass
+   an earlier writer. Sufficient existing ownership is reused immediately;
+   shared-to-exclusive upgrades are rejected without discarding the existing
+   lock or aborting the transaction.
 3. **Wait-for graph.** On each newly blocked acquisition, enqueue the request and
    rebuild outgoing edges from every waiter to its blockers. Blocker-only vertices
    have no outgoing edges. An eligible waiter may have an empty adjacency set.
@@ -77,7 +65,7 @@ under the mutex.
 
 ### Why queue dependencies matter
 
-Consider these requests in this order (T1, T2 and T3 label transactions):
+Consider three transactions making these requests in order:
 
 ```text
 T1 holds SHARED(X).
@@ -89,19 +77,17 @@ T1 requests EXCLUSIVE(Y).
 T1 -> T3 -> T2 -> T1
 ```
 
-The edge `T3 -> T2` comes from the waiting queue. T3's shared request is compatible
-with T1's shared ownership, so there is no `T3 -> T1` edge. A holder-only graph
-would miss `T3 -> T2` and therefore miss this deadlock. T1 closes the cycle and is
-aborted, allowing T2 and then T3 to proceed.
+The queue creates `T3 -> T2`. T3's shared request is compatible with T1's shared
+ownership, so there is no `T3 -> T1` edge. A holder-only graph would miss this
+deadlock. T1 closes the cycle and is aborted, allowing T2 and then T3 to proceed.
 
-Requester abort is sufficient because the live graph is acyclic before each new
-blocking request. Under the single-caller, single-pending-request contract and
-serialized metadata updates, appending a request adds outgoing edges only from
-that requester. Older waiters do not depend on later queue entries. Granting a
-queued lock does not introduce a new dependency: incompatible later waiters
-already depended on that request. Releases only remove dependencies. Thus every
-new cycle contains the newly blocked requester, and removing it eliminates all
-cycles introduced by that acquisition, even if DFS reports only one.
+The live graph is acyclic before each new blocking request. With one caller and
+at most one pending request per transaction, appending a request adds outgoing
+edges only from that requester: older waiters do not depend on later entries.
+Granting a queued lock adds no new dependency because incompatible later waiters
+already depended on it; releases only remove dependencies. Every new cycle
+therefore contains the requester, and aborting it removes all cycles introduced
+by the acquisition, even if DFS reports only one.
 
 ## Public API and usage
 
@@ -149,8 +135,7 @@ explicitly completed by their owner, including on application error paths.
 
 ## Build and run
 
-Use a C++17 compiler and the standard library; no external dependencies or build
-system are required. From the repository directory:
+Use a C++17 compiler and the standard library. From the repository directory:
 
 ```bash
 c++ -std=c++17 -Wall -Wextra -Wpedantic -pthread \
@@ -172,13 +157,6 @@ reuse and rejection, commit and explicit abort, conventional deadlock rollback,
 queue-dependent deadlock, independent resource progress and 400 concurrent
 transactional increments.
 
-Test and demo inspection helpers copy observations under the manager mutex using
-narrow friend access; they add no public API or production instrumentation.
-Atomic gates keep transactions at observable states. Five-second observation,
-worker and overall execution deadlines fail the executable instead of leaving
-workers hanging. Successful runs join every worker. There are no scheduling
-sleeps. The tests do not instrument or assert re-entry into a condition wait.
-
 Where supported, compile the tests with ThreadSanitizer:
 
 ```bash
@@ -187,9 +165,6 @@ c++ -std=c++17 -Wall -Wextra -Wpedantic -pthread -g -O1 -fsanitize=thread \
 
 ./test_lock_manager_tsan
 ```
-
-Repeated tests and sanitizer runs provide evidence for the exercised executions;
-they do not establish correctness for every possible execution.
 
 ## Complexity analysis
 
@@ -212,10 +187,9 @@ operations linear in table size. Queue erasure includes vector element shifts.
 Notification, scheduler delays and time blocked acquiring locks are excluded.
 
 The graph uses `O(V + E)` space; DFS requires `O(V)` auxiliary space, including its
-recursive stack. Dense graphs can have `O(V^2)` edges. The complete detection
-operation costs graph construction **plus** DFS, not simply `O(V + E)`: blocker
-computation repeatedly scans queues and holders, including compatible entries
-that do not produce edges.
+recursive stack. Dense graphs can have `O(V^2)` edges. Total detection time
+includes both graph construction and DFS: blocker computation also scans
+compatible entries that produce no edges.
 
 ## Correctness guarantees
 
@@ -240,7 +214,7 @@ crash-recovery or allocation-failure guarantees.
   produce quadratic queue dependencies and repeated scanning.
 - Recursive DFS has stack depth proportional to the traversal depth; this
   implementation targets small workloads.
-- No lock upgrades. Plan writes by acquiring exclusive ownership before reading.
+- No lock upgrades; read-modify-write requires exclusive ownership before reading.
 - No persistence, write-ahead log or crash durability.
 - No range or predicate locking; the key set is fixed at construction.
 - No distributed transactions, automatic retries or background detector.
@@ -252,7 +226,4 @@ crash-recovery or allocation-failure guarantees.
   acquisition. Do not share a handle between concurrent callers.
 - Transactions require explicit commit or abort; handle destruction does not
   release locks. The originating manager must outlive its handles and every
-  thread using it. There is no timeout or cancellation API for lock acquisition;
-  the test/demo deadlines belong only to those executables.
-
-The project does not claim production-grade performance, durability or scalability.
+  thread using it. There is no timeout or cancellation API for lock acquisition.
